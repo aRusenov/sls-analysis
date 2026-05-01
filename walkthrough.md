@@ -426,11 +426,151 @@ These would each, on inspection, further temper the posterior:
    meaningfully worse prognosis. The control-median prior is a single
    number across both subgroups.
 
-### F.5 Bottom line
+### F.5 Caveats: verification of trial constants
 
-The v2 headline of **93.9% P(success)** is an artifact of its specific
-modelling choices, not a robust read on the public evidence. The v3
-analysis lands at **~42%** under defensible defaults, with a plausible
-range of **30–70%** depending on how aggressive the analyst is willing to
-be about the control-median prior and dropout rate. The trial readout is
-much closer to a coin flip than v2 suggests.
+The v2 walkthrough Section A states the trial NCT as `NCT05026073` with
+enrollment "January 2022 (Month 0) → March 2024 (Month 26)" and population
+"first or second complete remission". A direct check against
+`ClinicalTrials.gov` reveals **two factual errors** that materially affect
+v2 and v3:
+
+| Field | v2 walkthrough says | Actual (ClinicalTrials.gov) |
+|---|---|---|
+| NCT ID | NCT05026073 *(unrelated trial)* | **NCT04229979** |
+| Trial start | January 2022 | **February 8, 2021** (ACTUAL) |
+| Population | "CR1 or CR2" | **CR2 / CRp2 only** |
+
+The 13-month calendar offset is large: the 72-deaths data cutoff (Dec 2025)
+is **Month 58** from Feb 2021, not Month 47.8. "Today" (Apr 2026) is
+**Month 62**, not Month 52. Patients have ~10–14 months *more* follow-up
+than v3 modelled, which makes 72 deaths a *stronger* drug-effect signal,
+not weaker. The CR2/CRp2 population also has worse baseline prognosis
+than v3's prior implicitly assumed.
+
+`sls_regal_bayesian_v4.py` corrects both. See Section G.
+
+---
+
+## G. v4 — Calendar Correction, CR2/CRp2 BAT, and Cure-Mixture Model
+
+The v3 analysis answered a methodologically narrower question — "given v2's
+modelling choices, are the priors and likelihoods properly specified?" v4
+addresses two further problems:
+
+1. **The trial constants v2/v3 used are wrong.** Calendar and population
+   corrections (above) reverse the direction of v3's bearish read.
+2. **The GPS-arm survival model.** Weibull k = 1 (exponential, constant
+   hazard) is mechanistically inappropriate for an immunotherapy with a
+   long-survivor plateau. v4 replaces it with a cure-mixture
+   `S(t) = π + (1 − π)·exp(−λt)`, marginalised over the cure fraction π.
+
+### G.1 What v4 changes
+
+| Change | v3 | v4 |
+|---|---|---|
+| Trial start (Month 0) | Jan 2022 *(wrong)* | **Feb 2021** (per CT.gov) |
+| 72-death cutoff | M47.8 | **M58** |
+| "Today" | M52 | **M62** |
+| BAT prior | N(12, 3) over [6, 20] *(CR1-anchored)* | **N(10, 3) over [5, 18]** *(CR2/CRp2-appropriate)* |
+| GPS arm survival | Exponential, median ctrl/HR | **Cure mixture**: π + (1 − π)·Exp(med = m_residual) |
+| Inferential target | true HR (well-defined under PH) | **observed HR at event 80** (well-defined under non-PH) |
+| M46-events evidence | not used | **Gaussian on m_60_sim − 46, σ = 3** |
+| Parameter grid | 2-D (HR × ctrl mOS) | **3-D (BAT × π × residual)** |
+
+### G.2 Output
+
+```
+  Marginal posteriors
+    BAT mOS                 : median 10.2 mo   90% CI [6.4, 14.4] mo
+    GPS cure fraction π     : median 0.26     90% CI [0.0, 0.48]
+    GPS residual mOS        : median 28.5 mo  90% CI [12.4, 38.9] mo
+
+  P(observed HR at event 80 ≤ 0.64)  :  97.3 %
+```
+
+### G.3 Why this flips v3's conclusion
+
+The 72-deaths data point lives in two very different regimes depending on
+the assumed calendar:
+
+- **v3 (M47.8 cutoff, BAT prior centered 12 mo):** patients have averaged
+  ~30–40 months follow-up; expected deaths under no drug effect with
+  censoring is ~80–90; observed 72 is a moderate signal that admits many
+  explanations.
+- **v4 (M58 cutoff, BAT prior centered 10 mo):** patients have averaged
+  ~40–50 months follow-up; expected deaths under no drug effect *with*
+  17% censoring is ~110+; observed 72 is a *strong* signal that requires
+  one of: (a) substantial GPS efficacy, (b) much higher BAT mOS than
+  CR2/CRp2 literature supports, or (c) much higher censoring than typical.
+
+### G.4 Sensitivity
+
+Each row varies one assumption while holding the rest at v4 defaults:
+
+| Variant | P(success) |
+|---|---|
+| **v4 default** | **97.3%** |
+| Restrict π = 0 only (no cure plateau) | 91.2% |
+| π ∈ [0, 0.1] (small cure) | 93.2% |
+| π ∈ [0.3, 0.5] (Reddit-style) | 98.9% |
+| **Censoring rate** |  |
+| Median 60 mo (~17% rate, default) | 97.3% |
+| Median 36 mo (~25% rate) | 94.1% |
+| Median 24 mo (~40% rate) | 82.1% |
+| Median 18 mo (~50% rate) | 60.0% |
+| **BAT prior** |  |
+| N(8, 2) bearish  | 99.6% |
+| N(10, 3) default | 97.3% |
+| N(12, 3) HMA+ven heavy | 95.1% |
+| N(14, 3) QUAZAR-CR1-like (generous) | 92.0% |
+| N(16, 3) most generous | 88.5% |
+
+**Robust finding:** P(success) is consistently 85–99% across reasonable
+combinations of cure-fraction prior and BAT prior. The only assumption
+that materially knocks it down is **very high censoring (≥ 40%)** — which
+would be unusually severe but not implausible for a small-cap, open-label,
+multi-country trial running across COVID + Russia/Ukraine disruption.
+
+### G.5 Engagement with the Reddit cure-fraction thesis
+
+The retail-DD post that prompted v4 (`r/sellaslifesciences`, "Why I now
+believe cure-fraction is around 50%") has both useful and unreliable
+components:
+
+**Worth incorporating (and v4 does):**
+- Calendar (Feb 2021 trial start) — verifiable on ClinicalTrials.gov
+- Cure-mixture model for GPS survival (mechanistically appropriate)
+- The M46-events / M58-deaths slope as evidence (not just one data point)
+
+**Not worth incorporating:**
+- Specific point estimate "cure fraction ≈ 50%". Two data points cannot
+  pin a 4-parameter cure model; the author finesses this by sweeping
+  BAT mOS, which just relocates the indeterminacy.
+- HLA → cure-rate proportionality. Source studies are n = 5–9; the
+  inferred ratio r ranges 4× (0.128 → 0.512) within the same biological
+  story.
+- Reported HR ≈ 0.33. Under a cure mixture, "the HR" is time-varying;
+  no single number is meaningful.
+- Q3 2026 timing for event 80 — heuristic, not probabilistic.
+
+The author's directional conclusion (data favors strong drug effect)
+*is* supported by v4, but for a different reason: it's the calendar
+correction (the trial has 10+ more months of follow-up than v3 modelled)
+that does most of the work, not the cure-mixture model per se.
+
+### G.6 Bottom line across versions
+
+| Version | P(HR ≤ 0.64) | Driver |
+|---|---|---|
+| v2 | 93.9% | Aggressive priors + double-counting |
+| v3 | 42.4% | Tighter priors + censoring + soft likelihoods, **wrong calendar** |
+| **v4** | **97.3%** | **Correct calendar + correct population**, cure mixture, single joint likelihood |
+
+The v3 → v4 reversal is dominated by **two factual corrections to the
+trial constants** (start date and population), each verifiable in
+ClinicalTrials.gov. The cure-mixture refinement adds robustness but is
+not the main driver. The data really is bullish — 72 deaths in 127
+CR2/CRp2 patients with 4–5 years of follow-up is a strong signal —
+provided one accepts the standard assumption that censoring is ~15–25%.
+The honest range is **~85–95% P(success)** across reasonable choices,
+falling to 60–75% only under extreme (≥ 40%) censoring scenarios.
