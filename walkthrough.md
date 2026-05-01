@@ -329,11 +329,108 @@ To reproduce the analysis:
 # Ensure dependencies are installed
 pip install numpy scipy matplotlib lifelines
 
-# Run the Bayesian analysis (~7 minutes)
+# Run the original (v2) Bayesian analysis (~7 minutes)
 python sls_regal_bayesian.py
+
+# Run the methodology-corrected (v3) analysis (~30 seconds, vectorised)
+python sls_regal_bayesian_v3.py
 
 # Run the Monte Carlo simulator (exploratory, <10 seconds)
 python sls_regal_simulator.py
 ```
 
-The RNG seed is fixed (`RNG_SEED = 2026` in `sls_regal_bayesian.py`) for reproducibility.
+The RNG seed is fixed (`RNG_SEED = 2026`) for reproducibility.
+
+---
+
+## F. v3 — Methodology Corrections
+
+A peer review of v2 identified several modelling choices that systematically
+biased the posterior toward optimism. `sls_regal_bayesian_v3.py` addresses
+them. The headline shifts from **P(HR ≤ 0.64) = 93.9%** (v2) to **42.4%**
+(v3) — a fundamentally different conclusion from the same public evidence.
+
+### F.1 What changed and why
+
+| # | Issue in v2 | Fix in v3 | Impact direction |
+|---|---|---|---|
+| 1 | **Zero censoring.** Every patient assumed observed to death. Open-label, ~4-year, multi-country trial would realistically have 15–25% censoring (consent withdrawal, lost-to-follow-up, administrative). All "missing" deaths attributed to drug effect. | Independent exponential censoring time per patient, median 60 months. ~17% censoring at ctrl median 12 mo. | Reduces optimism |
+| 2 | **Control-median prior too low/tight.** `N(9, 2)` over `[5, 15]` ignores QUAZAR-AML-001 (NEJM 2020), which had placebo median OS = 14.8 mo in the same broad population. | `N(12, 3)` over `[6, 20]` — centred ~2-3 mo below QUAZAR to allow for REGAL's CR2 inclusion. | Reduces optimism (largest single lever) |
+| 3 | **Hard floor `m80 ≥ 52`.** The actual evidence is "no public announcement by Month 52," not "event 80 has not occurred by Month 52." Industry pipeline from data lock → DSMB review → sponsor PR is 1–3 months. | Explicit operational-delay model: announcement = m80 + lag, lag ~ Normal(2.5, 1.5) months. Likelihood is `1 − Φ((52 − m80 − μ)/σ)`. | Reduces optimism (modest) |
+| 4 | **Hard futility cutoff `hr60 < 0.90`.** Real IDMCs use conditional power, not a fixed HR threshold. The exact rule is unknown; v2 picked one specific guess. | Logistic in observed HR: `P(pass) = σ((1.00 − hr60)/0.15)`. Equals 0.5 at HR = 1.00, 0.88 at 0.7, 0.12 at 1.3. | Reduces optimism |
+| 5 | **L1 × L_joint multiplied as independent.** Both likelihoods derive from the same simulated death curve through event 60 — multiplying double-counts that information. v2 noted the analogous issue *within* L_joint and bundled deaths+delay; the same fix wasn't applied across L1 and L_joint. | Single joint likelihood `L_all = E_sim[ p_idmc(hr60) · p_dc(d478) · p_no_announce(m80) ]`. The product is taken *inside* the expectation, so per-trial correlations between (hr60, d478, m80) are preserved automatically. | Removes double-counting |
+| 6 | **Death-count kernel σ = 2.5** is narrower than the sampling SD of the count statistic. | `σ = 5` (≈ sampling SD around the observed 72 deaths). | Slightly less peaky |
+| 7 | **1,000 MC sims/grid point.** Effective sample size at the posterior mode (HR ≈ 0.4) was small. | **3,000 sims/grid point**, fully vectorised across trials (~30 s wall time vs. ~7 min). | More stable estimate |
+
+### F.2 v3 Output
+
+```
+  HR PRIOR (LogNormal, mode ≈ 0.80)
+    Posterior median HR    : 0.820
+    90% credible interval  : [0.484, 1.145]
+    P(HR ≤ 0.64)          : 19.5 %
+
+  After joint evidence (IDMC pass + 72 deaths + no-announce-by-M52)
+    Posterior median HR    : 0.661
+    Posterior mean   HR    : 0.681
+    90% credible interval  : [0.417, 0.991]
+    P(HR ≤ 0.64)          : 42.4 %
+```
+
+Note that the upper bound of the 90% credible interval (0.991) is now *well
+above* the success threshold of 0.64 — the data does *not* rule out the
+null hypothesis with the level of confidence v2 suggested.
+
+### F.3 Attribution of the shift (single-fix sensitivity)
+
+Each row holds all v3 fixes constant except the one being tested:
+
+| Variant | P(HR ≤ 0.64) | Δ vs v3 |
+|---|---|---|
+| **v3 (full corrections)** | **42.4%** | — |
+| v3 + hard `m80 ≥ 52` floor (no announce delay) | 45.3% | +2.9 pp |
+| v3 with no censoring | 60.5% | +18.1 pp |
+| v3 with v2's narrow control prior `N(9, 2)` over `[5, 15]` | 69.2% | +26.8 pp |
+| v3 + pessimistic prior `N(13, 3.5)`, 25% censoring | 31.0% | −11.4 pp |
+
+Two clear takeaways:
+
+- **The control-median prior is the dominant lever.** The walkthrough's own
+  Section D.3 sensitivity table already showed this — moving the prior from
+  fixed-14m to `N(13, 3)` collapsed P(success) from 99.8% → 63.7%. v3 makes
+  the same point with a different prior choice and other corrections layered
+  on. A reasonable analyst can pick a prior that pushes the answer anywhere
+  in the **30–70%** range; **94% is not robust to any prior the published
+  literature actually supports**.
+
+- **Censoring matters almost as much as the prior.** With realistic dropout,
+  ~10–15 of the 127 patients are expected to be censored before any death
+  is observed. v2 had nowhere to attribute the resulting "missing" deaths
+  except to drug efficacy.
+
+### F.4 Limitations *still* not addressed in v3
+
+These would each, on inspection, further temper the posterior:
+
+1. **Non-proportional hazards in the treatment arm.** Immunotherapies often
+   exhibit late-divergence or early-harm patterns; v3 still uses Exponential
+   (k = 1) for GPS.
+2. **Crossover.** The trial is open-label. BAT patients can pursue other
+   active maintenance therapies post-randomisation, which inflates observed
+   BAT survival relative to a true "no-treatment" control.
+3. **Site-level dropout heterogeneity.** Geopolitical/COVID disruption
+   across the 26-month enrollment window likely produced clusters of
+   higher censoring at particular sites — not captured by an i.i.d.
+   exponential censoring time.
+4. **CR1 vs CR2 stratification.** REGAL pools both; CR2 patients carry
+   meaningfully worse prognosis. The control-median prior is a single
+   number across both subgroups.
+
+### F.5 Bottom line
+
+The v2 headline of **93.9% P(success)** is an artifact of its specific
+modelling choices, not a robust read on the public evidence. The v3
+analysis lands at **~42%** under defensible defaults, with a plausible
+range of **30–70%** depending on how aggressive the analyst is willing to
+be about the control-median prior and dropout rate. The trial readout is
+much closer to a coin flip than v2 suggests.
